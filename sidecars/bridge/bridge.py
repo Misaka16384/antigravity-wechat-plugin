@@ -24,10 +24,13 @@ from config_paths import (
     DEFAULT_CDN_BASE_URL,
     DEFAULT_INBOX_DIR,
     SIDECAR_DIR,
+    clear_throttle,
     file_lock,
+    is_throttle_active,
     load_account,
     load_state,
     locked_state,
+    record_throttle,
 )
 from extras import (
     capture_desktop_screenshot,
@@ -300,7 +303,7 @@ def safe_send_text(client: ILinkClient, peer_id: str, text: str, context_token: 
     wait_sec = 0.0
     with locked_state() as state:
         now = time.time()
-        if now < float(state.get("throttle_until") or 0.0):
+        if is_throttle_active(state, context_token, now):
             log("Skip send: currently in iLink throttle cooldown.")
             return False
         last_ts = float(state.get("last_send_ts") or 0.0)
@@ -317,7 +320,7 @@ def safe_send_text(client: ILinkClient, peer_id: str, text: str, context_token: 
     except ILinkThrottledError as exc:
         log(f"THROTTLED by iLink: {exc}")
         with locked_state() as state:
-            state["throttle_until"] = time.time() + THROTTLE_COOLDOWN_SEC
+            record_throttle(state, THROTTLE_COOLDOWN_SEC, context_token)
         return False
     except Exception as exc:
         log(f"send_text error: {exc}")
@@ -330,7 +333,7 @@ def safe_send_media(
     wait_sec = 0.0
     with locked_state() as state:
         now = time.time()
-        if now < float(state.get("throttle_until") or 0.0):
+        if is_throttle_active(state, context_token, now):
             log("Skip media send: currently in iLink throttle cooldown.")
             return False
         last_ts = float(state.get("last_send_ts") or 0.0)
@@ -350,7 +353,7 @@ def safe_send_media(
     except ILinkThrottledError as exc:
         log(f"THROTTLED by iLink during media send: {exc}")
         with locked_state() as state:
-            state["throttle_until"] = time.time() + THROTTLE_COOLDOWN_SEC
+            record_throttle(state, THROTTLE_COOLDOWN_SEC, context_token)
         return False
     except Exception as exc:
         log(f"send_{kind} error: {exc}")
@@ -1126,6 +1129,7 @@ class WeChatBridge:
             return
 
         dedup_key = make_msg_dedup_key(msg)
+        cleared_cooldown = False
         with locked_state() as state:
             processed: list[str] = state.get("processed_msg_ids") or []
             if dedup_key in processed:
@@ -1138,7 +1142,10 @@ class WeChatBridge:
                 peer_info = state["peers"].setdefault(peer_id, {})
                 peer_info["context_token"] = context_token
                 peer_info["updated_at"] = datetime.now(timezone.utc).isoformat()
+                cleared_cooldown = clear_throttle(state)
             inbox_dir = Path(state.get("inbox_dir") or DEFAULT_INBOX_DIR)
+        if cleared_cooldown:
+            log(f"Cleared stale iLink cooldown after receiving fresh context_token from {peer_id}")
 
         text, attachments, warnings = self.client.parse_and_download_inbound(msg, inbox_dir)
         log(

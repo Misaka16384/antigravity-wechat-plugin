@@ -63,6 +63,7 @@ def default_state() -> dict[str, Any]:
         "digest_auto_push": True,
         "pending_startup_dispatch": None,
         "throttle_until": 0.0,
+        "throttle_context_token": "",
         "last_send_ts": 0.0,
         "peers": {},
         "tracked_conversations": {},
@@ -124,11 +125,74 @@ def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     raw = json.dumps(data, ensure_ascii=False, indent=2)
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(raw)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        last_err: OSError | None = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.02 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def is_throttle_active(
+    state: dict[str, Any],
+    context_token: str = "",
+    now: float | None = None,
+) -> bool:
+    """Return True if iLink send cooldown is active for this context_token.
+
+    Automatically clears stale cooldowns once they expire OR once a fresher
+    inbound context_token replaces the token that triggered `ret=-2`.
+    """
+    ts = time.time() if now is None else now
+    until = float(state.get("throttle_until") or 0.0)
+    if until <= 0.0 or ts >= until:
+        if until > 0.0 or state.get("throttle_context_token"):
+            state["throttle_until"] = 0.0
+            state["throttle_context_token"] = ""
+        return False
+
+    cur_tok = (context_token or "").strip()
+    throttled_tok = (state.get("throttle_context_token") or "").strip()
+    if cur_tok and throttled_tok and cur_tok != throttled_tok:
+        state["throttle_until"] = 0.0
+        state["throttle_context_token"] = ""
+        return False
+    return True
+
+
+def record_throttle(
+    state: dict[str, Any],
+    cooldown_sec: float,
+    context_token: str = "",
+) -> None:
+    """Persist an iLink cooldown bound to the context_token that failed."""
+    state["throttle_until"] = time.time() + cooldown_sec
+    state["throttle_context_token"] = (context_token or "").strip()
+
+
+def clear_throttle(state: dict[str, Any]) -> bool:
+    """Clear any active iLink cooldown; returns True if one was cleared."""
+    had = float(state.get("throttle_until") or 0.0) > 0.0 or bool(
+        (state.get("throttle_context_token") or "").strip()
+    )
+    state["throttle_until"] = 0.0
+    state["throttle_context_token"] = ""
+    return had
 
 
 def read_json(path: Path, fallback: dict[str, Any] | None = None) -> dict[str, Any]:

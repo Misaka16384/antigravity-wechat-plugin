@@ -14,9 +14,11 @@ from config_paths import (
     DEFAULT_BASE_URL,
     DEFAULT_CDN_BASE_URL,
     HOOK_LOG_FILE,
+    is_throttle_active,
     load_account,
     load_state,
     locked_state,
+    record_throttle,
 )
 from ilink_client import ILinkClient, ILinkThrottledError, TYPING_STOP
 
@@ -87,7 +89,7 @@ def _send_with_pacing(account: dict[str, Any], peer_id: str, text: str, context_
     wait_sec = 0.0
     with locked_state() as st:
         now = time.time()
-        if now < float(st.get("throttle_until") or 0.0):
+        if is_throttle_active(st, context_token, now):
             hook_log("In throttle cooldown; skipped sending.")
             return False, 0, None
         last_ts = float(st.get("last_send_ts") or 0.0)
@@ -111,7 +113,7 @@ def _send_with_pacing(account: dict[str, Any], peer_id: str, text: str, context_
         return True, chunks, client
     except ILinkThrottledError as exc:
         with locked_state() as st:
-            st["throttle_until"] = time.time() + THROTTLE_COOLDOWN_SEC
+            record_throttle(st, THROTTLE_COOLDOWN_SEC, context_token)
         hook_log(f"THROTTLED while sending: {exc}")
         return False, 0, client
     except Exception as exc:

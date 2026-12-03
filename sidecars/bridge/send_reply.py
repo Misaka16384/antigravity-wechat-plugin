@@ -7,7 +7,15 @@ import sys
 import time
 from pathlib import Path
 
-from config_paths import DEFAULT_BASE_URL, DEFAULT_CDN_BASE_URL, load_account, load_state, locked_state
+from config_paths import (
+    DEFAULT_BASE_URL,
+    DEFAULT_CDN_BASE_URL,
+    is_throttle_active,
+    load_account,
+    load_state,
+    locked_state,
+    record_throttle,
+)
 from ilink_client import ILinkClient, ILinkThrottledError
 
 THROTTLE_COOLDOWN_SEC = 1800.0
@@ -55,7 +63,7 @@ def main() -> int:
     wait_sec = 0.0
     with locked_state() as st:
         now = time.time()
-        if now < float(st.get("throttle_until") or 0.0):
+        if is_throttle_active(st, context_token, now):
             print("Error: iLink send is currently in rate-limit cooldown.", file=sys.stderr)
             return 1
         last_ts = float(st.get("last_send_ts") or 0.0)
@@ -91,8 +99,11 @@ def main() -> int:
             st["last_send_ts"] = time.time()
     except ILinkThrottledError as exc:
         with locked_state() as st:
-            st["throttle_until"] = time.time() + THROTTLE_COOLDOWN_SEC
-        print(f"Error: throttled by iLink: {exc}", file=sys.stderr)
+            record_throttle(st, THROTTLE_COOLDOWN_SEC, context_token)
+        hint = ""
+        if "prepare failed" in str(exc).lower():
+            hint = " (hint: context_token may be expired after >24h inactivity; send any message in WeChat to refresh it)"
+        print(f"Error: throttled by iLink: {exc}{hint}", file=sys.stderr)
         return 1
     except Exception as exc:
         print(f"Error sending via iLink: {exc}", file=sys.stderr)

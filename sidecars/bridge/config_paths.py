@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import time
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -44,6 +46,10 @@ DEFAULT_INBOX_DIR = Path(
 DEFAULT_BASE_URL = "https://ilinkai.weixin.qq.com"
 DEFAULT_CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
 
+MAX_OUTBOX_ITEMS = 30
+OUTBOX_MAX_AGE_SEC = 7 * 86400.0
+OUTBOX_DEDUP_WINDOW_SEC = 300.0
+
 
 def get_venv_python() -> Path:
     if os.name == "nt":
@@ -66,6 +72,7 @@ def default_state() -> dict[str, Any]:
         "throttle_context_token": "",
         "last_send_ts": 0.0,
         "peers": {},
+        "pending_outbox": [],
         "tracked_conversations": {},
         "watched_conversations": {},
         "processed_msg_ids": [],
@@ -195,16 +202,115 @@ def clear_throttle(state: dict[str, Any]) -> bool:
     return had
 
 
+def prune_outbox(state: dict[str, Any], now: float | None = None) -> list[dict[str, Any]]:
+    """Prune expired or malformed outbox entries and enforce the bounded queue cap."""
+    ts = time.time() if now is None else now
+    raw = state.get("pending_outbox")
+    if not isinstance(raw, list):
+        state["pending_outbox"] = []
+        return []
+    kept: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        peer_id = str(item.get("peer_id") or "").strip()
+        kind = str(item.get("kind") or "").strip()
+        if not peer_id or kind not in ("text", "image", "file"):
+            continue
+        created_ts = float(item.get("created_ts") or 0.0)
+        if created_ts > 0.0 and (ts - created_ts) > OUTBOX_MAX_AGE_SEC:
+            continue
+        kept.append(item)
+    if len(kept) > MAX_OUTBOX_ITEMS:
+        kept = kept[-MAX_OUTBOX_ITEMS:]
+    state["pending_outbox"] = kept
+    return kept
+
+
+def enqueue_outbox_item(
+    state: dict[str, Any],
+    peer_id: str,
+    kind: str,
+    *,
+    text: str = "",
+    path: str = "",
+    source: str = "send_reply",
+    now: float | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Queue a message/media item for automatic delivery on the next WeChat wakeup."""
+    ts = time.time() if now is None else now
+    outbox = prune_outbox(state, now=ts)
+    for existing in reversed(outbox):
+        if (
+            existing.get("peer_id") == peer_id
+            and existing.get("kind") == kind
+            and existing.get("text", "") == text
+            and existing.get("path", "") == path
+            and abs(ts - float(existing.get("created_ts") or 0.0)) <= OUTBOX_DEDUP_WINDOW_SEC
+        ):
+            return existing, False
+
+    item: dict[str, Any] = {
+        "id": f"obx_{secrets.token_hex(4)}",
+        "peer_id": peer_id,
+        "kind": kind,
+        "text": text,
+        "path": path,
+        "source": source,
+        "created_at": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(),
+        "created_ts": ts,
+        "attempts": 0,
+    }
+    outbox.append(item)
+    if len(outbox) > MAX_OUTBOX_ITEMS:
+        outbox = outbox[-MAX_OUTBOX_ITEMS:]
+    state["pending_outbox"] = outbox
+    return item, True
+
+
+def count_outbox_for_peer(state: dict[str, Any], peer_id: str, now: float | None = None) -> int:
+    ts = time.time() if now is None else now
+    raw = state.get("pending_outbox")
+    if not isinstance(raw, list):
+        return 0
+    cnt = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("peer_id") or "").strip() != peer_id:
+            continue
+        created_ts = float(item.get("created_ts") or 0.0)
+        if created_ts > 0.0 and (ts - created_ts) > OUTBOX_MAX_AGE_SEC:
+            continue
+        cnt += 1
+    return cnt
+
+
+def clear_outbox_for_peer(state: dict[str, Any], peer_id: str) -> int:
+    raw = state.get("pending_outbox")
+    if not isinstance(raw, list):
+        state["pending_outbox"] = []
+        return 0
+    kept = [it for it in raw if not (isinstance(it, dict) and str(it.get("peer_id") or "").strip() == peer_id)]
+    removed = len(raw) - len(kept)
+    state["pending_outbox"] = kept
+    return removed
+
+
 def read_json(path: Path, fallback: dict[str, Any] | None = None) -> dict[str, Any]:
     if not path.exists():
         return dict(fallback) if fallback is not None else {}
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            obj = json.load(f)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        pass
+    for attempt in range(8):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                return obj
+            break
+        except PermissionError:
+            time.sleep(0.015 * (attempt + 1))
+        except Exception:
+            break
     return dict(fallback) if fallback is not None else {}
 
 

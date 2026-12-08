@@ -6,7 +6,8 @@ All-in-one Antigravity plugin that connects your **WeChat** to **Antigravity App
 - **Native Multimodal Voice Listening (Zero-Compiler Cross-Platform)**: Downloads WeChat voice messages and decodes `SILK v3` -> standard 24 kHz `.wav` via **`silk-wasm`** (pure WebAssembly, zero C compiler needed on Windows, macOS Apple Silicon/Intel, or Linux, with `pilk` & `ffmpeg` fallbacks), so Antigravity directly hears your real voice, tone, and intent via `read_file`—with automatic fallback to WeChat ASR text if decoding ever fails.
 - **Built-in Proactive WeChat MCP Tools**: `wechat_assistant_status`, `wechat_send_file`, `wechat_send_image`, `wechat_send_text`—no hardcoded paths or manual shell approvals needed.
 - **Integrated WeFlow MCP Proxy**: Automatically discovers `weflow-cli`, fixes Antigravity's tool-name compatibility (`wechat.list_sessions` -> `wechat_list_sessions` so all 32 tools pass `^[a-zA-Z0-9_-]{1,64}$`), and auto-installs `weflow-cli` during `/wechat-setup` if missing.
-- **Power-User WeChat Slash Commands**: `/ls`, `/bind`, `/unbind`, `/projects`, `/new-in`, `/watch`, `/unwatch`, `/screen`, `/sys`, `/model`, `/status`, `/help`.
+- **Automatic Outbox Queue & Zero-Cost Wakeup**: When iLink's 24h `context_token` window expires or throttles (`ret=-2`), outbound messages, media, and `/watch` alerts are queued locally in `pending_outbox` and automatically flushed on your next WeChat message—or send `.` / `/ping` for an instant zero-LLM-cost refresh & catch-up.
+- **Power-User WeChat Slash Commands**: `.` / `/ping`, `/outbox`, `/ls`, `/bind`, `/unbind`, `/projects`, `/new-in`, `/watch`, `/unwatch`, `/screen`, `/sys`, `/model`, `/status`, `/help`.
 
 ### Platform Compatibility
 
@@ -94,7 +95,7 @@ antigravity-wechat-plugin/
     ├── bridge.py                    # iLink long-poll daemon & slash commands
     ├── ilink_client.py              # iLink API + AES-128-ECB CDN + SILK v3 -> WAV decoder
     ├── stop_hook.py                 # Pushes final replies & /watch alerts back to WeChat
-    ├── send_reply.py                # Outbound text/image/file CLI helper
+    ├── send_reply.py                # Outbound text/image/file CLI helper with auto-outbox queue
     ├── login.py                     # Interactive ClawBot QR login
     ├── extras.py                    # Projects, screenshots, system stats, digest helpers
     ├── setup.py                     # Guided setup & health-check CLI

@@ -14,6 +14,7 @@ from config_paths import (
     DEFAULT_BASE_URL,
     DEFAULT_CDN_BASE_URL,
     HOOK_LOG_FILE,
+    enqueue_outbox_item,
     is_throttle_active,
     load_account,
     load_state,
@@ -85,13 +86,15 @@ def extract_latest_reply(transcript_path: str, after_step_index: int) -> tuple[i
     return best_step, best_content
 
 
-def _send_with_pacing(account: dict[str, Any], peer_id: str, text: str, context_token: str) -> tuple[bool, int, ILinkClient | None]:
+def _send_with_pacing(
+    account: dict[str, Any], peer_id: str, text: str, context_token: str
+) -> tuple[bool, int, ILinkClient | None, bool]:
     wait_sec = 0.0
     with locked_state() as st:
         now = time.time()
         if is_throttle_active(st, context_token, now):
-            hook_log("In throttle cooldown; skipped sending.")
-            return False, 0, None
+            hook_log("In throttle cooldown; deferring to outbox.")
+            return False, 0, None, True
         last_ts = float(st.get("last_send_ts") or 0.0)
         if now - last_ts < 1.5:
             wait_sec = 1.5 - (now - last_ts)
@@ -110,15 +113,15 @@ def _send_with_pacing(account: dict[str, Any], peer_id: str, text: str, context_
         chunks = client.send_text(peer_id, text, context_token)
         with locked_state() as st:
             st["last_send_ts"] = time.time()
-        return True, chunks, client
+        return True, chunks, client, False
     except ILinkThrottledError as exc:
         with locked_state() as st:
             record_throttle(st, THROTTLE_COOLDOWN_SEC, context_token)
         hook_log(f"THROTTLED while sending: {exc}")
-        return False, 0, client
+        return False, 0, client, True
     except Exception as exc:
         hook_log(f"Error sending to WeChat: {exc}")
-        return False, 0, client
+        return False, 0, client, False
 
 
 def _handle_watched_conversation(payload: dict[str, Any], conv_id: str, watch: dict[str, Any], state: dict[str, Any]) -> None:
@@ -150,10 +153,10 @@ def _handle_watched_conversation(payload: dict[str, Any], conv_id: str, watch: d
     if not account:
         return
     peer_id = (watch.get("peer_id") or "").strip()
-    context_token = (((state.get("peers") or {}).get(peer_id) or {}).get("context_token") or "").strip()
-    if not peer_id or not context_token:
-        hook_log(f"Watch alert skipped (missing context_token) conv={conv_id[:8]}")
+    if not peer_id:
+        hook_log(f"Watch alert skipped (missing peer_id) conv={conv_id[:8]}")
         return
+    context_token = (((state.get("peers") or {}).get(peer_id) or {}).get("context_token") or "").strip()
 
     proj = watch.get("project") or "未知项目"
     summary = watch.get("summary") or ""
@@ -166,7 +169,11 @@ def _handle_watched_conversation(payload: dict[str, Any], conv_id: str, watch: d
     footer = f"\n\n（发 /bind {conv_id[:8]} 可直接在微信里追问该会话）"
     msg = header + body + footer
 
-    ok, chunks, _ = _send_with_pacing(account, peer_id, msg, context_token)
+    if not context_token:
+        ok, chunks, throttled = False, 0, True
+    else:
+        ok, chunks, _, throttled = _send_with_pacing(account, peer_id, msg, context_token)
+
     if ok:
         with locked_state() as st:
             st.setdefault("watched_conversations", {}).pop(conv_id, None)
@@ -174,6 +181,14 @@ def _handle_watched_conversation(payload: dict[str, Any], conv_id: str, watch: d
             if tr is not None and step_idx >= 0:
                 tr["last_sent_step_index"] = max(int(tr.get("last_sent_step_index", -1)), step_idx)
         hook_log(f"Sent /watch alert for conv={conv_id[:8]} step={step_idx} chunks={chunks}")
+    elif throttled:
+        with locked_state() as st:
+            enqueue_outbox_item(st, peer_id, "text", text=msg, source="watch")
+            st.setdefault("watched_conversations", {}).pop(conv_id, None)
+            tr = (st.get("tracked_conversations") or {}).get(conv_id)
+            if tr is not None and step_idx >= 0:
+                tr["last_sent_step_index"] = max(int(tr.get("last_sent_step_index", -1)), step_idx)
+        hook_log(f"Queued /watch alert into outbox for conv={conv_id[:8]} step={step_idx}")
 
 
 def handle_stop(payload: dict[str, Any]) -> None:
@@ -252,17 +267,23 @@ def handle_stop(payload: dict[str, Any]) -> None:
     peer_info = (state.get("peers") or {}).get(peer_id) or {}
     context_token = (peer_info.get("context_token") or "").strip()
     typing_ticket = (peer_info.get("typing_ticket") or "").strip()
-    if not peer_id or not context_token:
-        hook_log(f"Missing peer_id or context_token for conv={conv_id}")
+    if not peer_id:
+        hook_log(f"Missing peer_id for conv={conv_id}")
         return
 
     formatted = format_for_wechat(reply_text)
     if not formatted:
         return
 
-    ok, chunks, client = _send_with_pacing(account, peer_id, formatted, context_token)
-    if ok:
+    if not context_token:
+        ok, chunks, client, throttled = False, 0, None, True
+    else:
+        ok, chunks, client, throttled = _send_with_pacing(account, peer_id, formatted, context_token)
+
+    if ok or throttled:
         with locked_state() as st:
+            if throttled and not ok:
+                enqueue_outbox_item(st, peer_id, "text", text=formatted, source="stop_hook")
             tr = st["tracked_conversations"].get(conv_id)
             if tr is not None:
                 if step_idx >= 0:
@@ -272,12 +293,15 @@ def handle_stop(payload: dict[str, Any]) -> None:
                     tr["typing_active"] = False
             if fully_idle:
                 st.setdefault("watched_conversations", {}).pop(conv_id, None)
-        hook_log(f"Sent reply to {peer_id} conv={conv_id[:8]} step={step_idx} chunks={chunks} idle={fully_idle}")
-        if fully_idle and typing_ticket and client is not None:
-            try:
-                client.send_typing(peer_id, typing_ticket, TYPING_STOP)
-            except Exception:
-                pass
+        if ok:
+            hook_log(f"Sent reply to {peer_id} conv={conv_id[:8]} step={step_idx} chunks={chunks} idle={fully_idle}")
+            if fully_idle and typing_ticket and client is not None:
+                try:
+                    client.send_typing(peer_id, typing_ticket, TYPING_STOP)
+                except Exception:
+                    pass
+        else:
+            hook_log(f"Queued reply into outbox for {peer_id} conv={conv_id[:8]} step={step_idx} idle={fully_idle}")
 
 
 def main() -> int:

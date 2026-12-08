@@ -24,12 +24,15 @@ from config_paths import (
     DEFAULT_CDN_BASE_URL,
     DEFAULT_INBOX_DIR,
     SIDECAR_DIR,
+    clear_outbox_for_peer,
     clear_throttle,
+    count_outbox_for_peer,
     file_lock,
     is_throttle_active,
     load_account,
     load_state,
     locked_state,
+    prune_outbox,
     record_throttle,
 )
 from extras import (
@@ -56,6 +59,7 @@ TYPING_HEARTBEAT_INTERVAL = 20.0
 TYPING_MAX_DURATION = 600.0
 MAX_PROCESSED_IDS = 500
 THROTTLE_COOLDOWN_SEC = 1800.0  # 30 min backoff on ret=-2
+MAX_DRAIN_PER_WAKEUP = 7  # stay comfortably under iLink's ~10 proactive msg cap
 
 _SEND_REPLY_SCRIPT = str(SIDECAR_DIR / "send_reply.py")
 BRAIN_DIR = Path.home() / ".gemini" / "antigravity" / "brain"
@@ -368,6 +372,7 @@ class WeChatBridge:
         self.stop_event = threading.Event()
 
         self._batch_lock = threading.Lock()
+        self._outbox_lock = threading.Lock()
         self._pending_batches: dict[str, dict[str, Any]] = {}
         self._batch_timers: dict[str, threading.Timer] = {}
 
@@ -441,13 +446,147 @@ class WeChatBridge:
                 except Exception:
                     pass
 
+    def _drain_outbox(
+        self, peer_id: str, context_token: str, *, explicit_wakeup: bool = False
+    ) -> tuple[int, int]:
+        """Deliver cached outbox items for `peer_id` using a fresh `context_token`."""
+        if not self.client or not peer_id or not context_token:
+            return 0, 0
+        with self._outbox_lock:
+            with locked_state() as st:
+                outbox = prune_outbox(st)
+                batch = [
+                    dict(it)
+                    for it in outbox
+                    if str(it.get("peer_id") or "").strip() == peer_id
+                ][:MAX_DRAIN_PER_WAKEUP]
+
+            sent_count = 0
+            hit_failure = False
+            for item in batch:
+                item_id = str(item.get("id") or "")
+                kind = str(item.get("kind") or "text")
+                created_ts = float(item.get("created_ts") or 0.0)
+                tstr = (
+                    datetime.fromtimestamp(created_ts).strftime("%m-%d %H:%M")
+                    if created_ts > 0.0
+                    else "稍早"
+                )
+
+                ok = False
+                if kind == "text":
+                    raw_text = str(item.get("text") or "").strip()
+                    if not raw_text:
+                        ok = True
+                    else:
+                        body = f"📬 [补发 · {tstr}]\n{raw_text}"
+                        ok = safe_send_text(self.client, peer_id, body, context_token)
+                elif kind in ("image", "file"):
+                    media_path = Path(str(item.get("path") or ""))
+                    if not media_path.is_file():
+                        log(f"Outbox media missing on disk, skipping: {media_path}")
+                        safe_send_text(
+                            self.client,
+                            peer_id,
+                            f"⚠️ 补发跳过（{tstr}）：本地文件已不存在（{media_path.name or media_path}）。",
+                            context_token,
+                        )
+                        ok = True
+                    else:
+                        ok = safe_send_media(self.client, peer_id, media_path, context_token, kind=kind)
+                else:
+                    ok = True
+
+                if ok:
+                    sent_count += 1
+                    with locked_state() as st:
+                        raw = st.get("pending_outbox") or []
+                        st["pending_outbox"] = [
+                            it for it in raw if not (isinstance(it, dict) and str(it.get("id") or "") == item_id)
+                        ]
+                else:
+                    hit_failure = True
+                    with locked_state() as st:
+                        for it in st.get("pending_outbox") or []:
+                            if isinstance(it, dict) and str(it.get("id") or "") == item_id:
+                                it["attempts"] = int(it.get("attempts") or 0) + 1
+                                break
+                    log(f"Outbox drain stopped at item={item_id} (peer={peer_id}); will retry on next wakeup.")
+                    break
+
+            remaining = count_outbox_for_peer(load_state(), peer_id)
+            if sent_count > 0:
+                log(f"Drained {sent_count} outbox item(s) for {peer_id} (remaining={remaining})")
+
+            if not hit_failure and remaining > 0 and sent_count > 0:
+                safe_send_text(
+                    self.client,
+                    peer_id,
+                    f"📬 已自动补发 {sent_count} 条缓存消息，还有 {remaining} 条待补发，再发一个 `.` 即可继续接收。",
+                    context_token,
+                )
+            elif explicit_wakeup and not hit_failure:
+                if sent_count > 0:
+                    safe_send_text(
+                        self.client,
+                        peer_id,
+                        f"✅ 微信窗口已刷新，并补发全部 {sent_count} 条积压消息。",
+                        context_token,
+                    )
+                elif remaining == 0:
+                    safe_send_text(
+                        self.client,
+                        peer_id,
+                        "✅ 微信连接已刷新（24h 窗口已重置，当前无积压消息）。",
+                        context_token,
+                    )
+                else:
+                    safe_send_text(
+                        self.client,
+                        peer_id,
+                        f"⚠️ 窗口已刷新，但仍有 {remaining} 条待补发消息发送受阻，请稍后再发 `.` 重试。",
+                        context_token,
+                    )
+            return sent_count, remaining
+
+    def _spawn_outbox_drain(self, peer_id: str, context_token: str, *, explicit_wakeup: bool = False) -> None:
+        t = threading.Thread(
+            target=self._drain_outbox,
+            args=(peer_id, context_token),
+            kwargs={"explicit_wakeup": explicit_wakeup},
+            daemon=True,
+        )
+        t.start()
+
     def _handle_slash_command(self, peer_id: str, context_token: str, text: str) -> bool:
         stripped = text.strip()
+        if stripped in (".", "。"):
+            self._spawn_outbox_drain(peer_id, context_token, explicit_wakeup=True)
+            return True
         if not stripped.startswith("/"):
             return False
         parts = stripped.split(maxsplit=1)
         cmd = parts[0].lower()
         arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if cmd in ("/ping", "/wake"):
+            self._spawn_outbox_drain(peer_id, context_token, explicit_wakeup=True)
+            return True
+
+        if cmd in ("/outbox", "/queue"):
+            assert self.client is not None
+            if arg.lower() == "clear":
+                with locked_state() as st:
+                    removed = clear_outbox_for_peer(st, peer_id)
+                safe_send_text(
+                    self.client,
+                    peer_id,
+                    f"已清空 {removed} 条待补发缓存消息。",
+                    context_token,
+                )
+                return True
+            self._spawn_outbox_drain(peer_id, context_token, explicit_wakeup=True)
+            return True
 
         if cmd in ("/new", "/reset", "/unbind"):
             with locked_state() as state:
@@ -891,6 +1030,7 @@ class WeChatBridge:
             model = state.get("model") or "（跟随 Antigravity 默认）"
             inbox = state.get("inbox_dir") or str(DEFAULT_INBOX_DIR)
             watch_n = len(state.get("watched_conversations") or {})
+            outbox_n = count_outbox_for_peer(state, peer_id)
             digest_auto = "开启" if state.get("digest_auto_push", True) else "关闭"
             reply = (
                 "Antigravity 微信小助理运行正常\n"
@@ -898,6 +1038,7 @@ class WeChatBridge:
                 f"- 新建默认项目: {target_proj_name}\n"
                 f"- 指定模型: {model}\n"
                 f"- 盯梢中任务: {watch_n} 个\n"
+                f"- 待补发队列: {outbox_n} 条\n"
                 f"- 每日简报自动推送: {digest_auto}\n"
                 f"- 文件收件箱: {inbox}\n"
                 "发 /help 查看完整操作指南"
@@ -951,10 +1092,12 @@ class WeChatBridge:
                 "• /screen — 远程截一张电脑桌面图（锁屏时自动改发系统状态）\n"
                 "• /sys — 查看 CPU/内存/磁盘/活跃窗口\n"
                 "• /digest — 获取最新每日简报（如已配置）\n\n"
-                "【六、通用控制】\n"
+                "【六、通用控制 & 保活补发】\n"
+                "• . 或 /ping — 零开销秒刷微信窗口并自动补发积压消息（不唤醒大模型）\n"
+                "• /outbox [clear] — 立即补发或清空待发队列\n"
                 "• /new — 在当前目标项目下开全新对话\n"
                 "• /model <模型名|default> — 设置新会话模型\n"
-                "• /status — 查看当前会话、项目、盯梢与收件箱状态"
+                "• /status — 查看当前会话、项目、盯梢、队列与收件箱状态"
             )
             assert self.client is not None
             safe_send_text(self.client, peer_id, reply, context_token)
@@ -1130,6 +1273,7 @@ class WeChatBridge:
 
         dedup_key = make_msg_dedup_key(msg)
         cleared_cooldown = False
+        pending_outbox_n = 0
         with locked_state() as state:
             processed: list[str] = state.get("processed_msg_ids") or []
             if dedup_key in processed:
@@ -1143,6 +1287,7 @@ class WeChatBridge:
                 peer_info["context_token"] = context_token
                 peer_info["updated_at"] = datetime.now(timezone.utc).isoformat()
                 cleared_cooldown = clear_throttle(state)
+                pending_outbox_n = count_outbox_for_peer(state, peer_id)
             inbox_dir = Path(state.get("inbox_dir") or DEFAULT_INBOX_DIR)
         if cleared_cooldown:
             log(f"Cleared stale iLink cooldown after receiving fresh context_token from {peer_id}")
@@ -1150,12 +1295,19 @@ class WeChatBridge:
         text, attachments, warnings = self.client.parse_and_download_inbound(msg, inbox_dir)
         log(
             f"Inbound from {peer_id}: text_len={len(text)} "
-            f"attachments={len(attachments)} warnings={len(warnings)}"
+            f"attachments={len(attachments)} warnings={len(warnings)} outbox={pending_outbox_n}"
         )
 
-        # Slash commands execute immediately without debounce.
+        # Slash & silent wakeup commands execute immediately without debounce.
         if text and not attachments and self._handle_slash_command(peer_id, context_token, text):
+            # If this was another slash command (not /ping, ., /outbox) and outbox has items, drain in background.
+            cmd_head = text.strip().split(maxsplit=1)[0].lower()
+            if pending_outbox_n > 0 and context_token and cmd_head not in (".", "。", "/ping", "/wake", "/outbox", "/queue"):
+                self._spawn_outbox_drain(peer_id, context_token, explicit_wakeup=False)
             return
+
+        if pending_outbox_n > 0 and context_token:
+            self._spawn_outbox_drain(peer_id, context_token, explicit_wakeup=False)
 
         if not text and not attachments and not warnings:
             # Unsupported rich card (e.g.,公众号卡片/合并转发) arrived empty
